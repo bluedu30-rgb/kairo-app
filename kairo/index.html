@@ -6,6 +6,8 @@
 <title>Kairo</title>
 <script>try{if(localStorage.getItem("kairo_theme")==="day")document.documentElement.dataset.theme="day"}catch(e){}</script>
 <link href="https://fonts.googleapis.com/css2?family=Quicksand:wght@500;700&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js"></script>
+<script src="config.js"></script>
 <style>
 :root{color-scheme:dark;--bg:#0a0614;--card:rgba(255,255,255,.045);--line:rgba(167,139,250,.16);--gold:#b794f6;--gold2:#cdb4ff;--txt:#fff;--mute:#a79bc4;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
 *{box-sizing:border-box}
@@ -278,17 +280,227 @@ function applyTheme(){const t=themeOf();if(document.documentElement.dataset.them
 function setTheme(t){const S=st.settings=st.settings||{pw:25,pb:5,notif:true};if(S.theme===t)return;S.theme=t;save();const go=()=>{applyTheme();render()};if(document.startViewTransition)document.startViewTransition(go);else{const r=document.documentElement;r.classList.add('tr');go();setTimeout(()=>r.classList.remove('tr'),500)}}
 const newId=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
 
+/* ---------- DONNÉES : Supabase (remplace le stockage Claude) ---------- */
+const CFG=window.KAIRO_CONFIG||{};
+let sb=null,SY={};
+function sbClient(){
+  if(sb)return sb;
+  if(!window.supabase||!CFG.SUPABASE_URL||!CFG.SUPABASE_PUBLISHABLE_KEY)throw new Error('configuration Supabase manquante (config.js)');
+  sb=window.supabase.createClient(CFG.SUPABASE_URL,CFG.SUPABASE_PUBLISHABLE_KEY,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:false}});
+  return sb;
+}
+const ok=r=>{if(r&&r.error)throw r.error;return r?r.data:null};
+const DT=x=>/^\d{4}-\d{2}-\d{2}$/.test(x||'')?x:null;
+const IN=x=>Number.isFinite(+x)?Math.round(+x):0;
+const clone=x=>JSON.parse(JSON.stringify(x));
+const sbFrom=t=>sbClient().from(t);
+const phPath=pid=>uid+'/'+pid+'.jpg';
+function ensureIds(a){(a||[]).forEach(x=>{if(x&&typeof x==='object'&&!x.id)x.id=newId()});return a||[]}
+
+/* Lignes à enregistrer pour chaque table, calculées à partir de l'état de l'appli */
+function buildRows(s){
+  const T={},KN=['tasks','habits','challenges','cds','bilans','focus','jn','jcats','jdel','jcdel','jp','friends','settings'];
+  T.tasks={keys:['id'],rows:ensureIds(s.tasks).map(t=>({id:String(t.id),date:DT(t.date),done:!!t.done,data:t}))};
+  T.habits={keys:['id'],rows:ensureIds(s.habits).map(x=>({id:String(x.id),data:x}))};
+  T.challenges={keys:['id'],rows:ensureIds(s.challenges).map(x=>({id:String(x.id),data:x}))};
+  T.countdowns={keys:['id'],rows:ensureIds(s.cds).map(x=>({id:String(x.id),date:DT(x.date),data:x}))};
+  T.bilans={keys:['id'],rows:ensureIds(s.bilans).map(x=>({id:String(x.id),date:DT(x.date),ts:x.ts==null?null:IN(x.ts),data:x}))};
+  T.focus_sessions={keys:['id'],rows:ensureIds(s.focus).map(x=>({id:String(x.id),date:DT(x.date),ts:x.ts==null?null:IN(x.ts),sec:IN(x.sec),mode:x.mode==null?null:String(x.mode),data:x}))};
+  T.journal_notes={keys:['id'],rows:ensureIds(s.jn).map(n=>{const d=Object.assign({},n);['id','date','title','cat','ts','txt'].forEach(k=>delete d[k]);
+    return {id:String(n.id),date:DT(n.date),title:n.title||'',cat:n.cat||'',ts:n.ts==null?null:IN(n.ts),txt:n.txt||'',data:d}})};
+  T.journal_categories={keys:['id'],rows:(Array.isArray(s.jcats)?s.jcats:[]).map((c,i)=>{const d=Object.assign({},c);delete d.id;delete d.n;return {id:String(c.id),name:c.n||'',position:i,data:d}})};
+  T.journal_deletions={keys:['kind','id'],noDelete:true,rows:[...(s.jdel||[]).map(i=>({kind:'note',id:String(i)})),...(s.jcdel||[]).map(i=>({kind:'cat',id:String(i)}))]};
+  T.friendships={keys:['friend_id'],rows:(s.friends||[]).map(f=>({friend_id:String(f)}))};
+  T.photos_j={table:'photos',keys:['id'],rows:(s.jp||[]).map(j=>{const pid=String(j.pid||j.id);return {id:pid,kind:'journal',task_id:null,date:DT(j.date),descr:j.desc||'',storage_path:phPath(pid)}})};
+  const pt=[];(s.tasks||[]).forEach(t=>{const l=t.photos||(t.photo?[t.id]:[]);l.forEach(pid=>pt.push({id:String(pid),kind:'task',task_id:String(t.id),date:DT(t.date),descr:'',storage_path:phPath(pid)}))});
+  T.photos_t={table:'photos',keys:['id'],soft:true,rows:pt};
+  const S=Object.assign({},s.settings||{}),sx=Object.assign({},S);['theme','pw','pb','notif'].forEach(k=>delete sx[k]);
+  const ex={};Object.keys(s).forEach(k=>{if(KN.indexOf(k)<0&&s[k]!==undefined)ex[k]=s[k]});
+  T.user_settings={single:'user_settings',row:{theme:S.theme==='day'?'day':'night',pomodoro_work:IN(S.pw||25)||25,pomodoro_break:IN(S.pb||5)||5,notif:S.notif!==false,data:{settings_extra:sx,extra:ex}}};
+  return T;
+}
+const matchOf=(keys,r)=>{const m={user_id:uid};keys.forEach(k=>m[k]=r[k]);return m};
+const keyOf=(keys,r)=>keys.map(k=>r[k]).join(':');
+
+async function putRow(table,keys,r){
+  const body=Object.assign({},r);keys.forEach(k=>delete body[k]);
+  const k0=keys[0];
+  if(Object.keys(body).length){
+    const u=ok(await sbFrom(table).update(body).match(matchOf(keys,r)).select(k0));
+    if(u&&u.length)return;
+  }else{
+    const e=ok(await sbFrom(table).select(k0).match(matchOf(keys,r)).limit(1));
+    if(e&&e.length)return;
+  }
+  ok(await sbFrom(table).insert(Object.assign({user_id:uid},r)));
+}
+/* Envoie seulement ce qui a changé depuis la dernière synchronisation (insert / update / delete) */
+async function syncKeyed(name,table,def){
+  const keys=def.keys,prev=SY[name]||(SY[name]=new Map()),cur=new Map();
+  def.rows.forEach(r=>cur.set(keyOf(keys,r),r));
+  const todo=[];cur.forEach((r,k)=>{const s=JSON.stringify(r);if(prev.get(k)!==s)todo.push([k,r,s])});
+  const gone=def.noDelete?[]:[...prev.keys()].filter(k=>!cur.has(k));
+  const news=todo.filter(x=>!prev.has(x[0])),olds=todo.filter(x=>prev.has(x[0]));
+  if(news.length){
+    const r=await sbFrom(table).insert(news.map(x=>Object.assign({user_id:uid},x[1])));
+    if(r&&r.error){if(r.error.code!=='23505')throw r.error;for(const x of news)await putRow(table,keys,x[1])}
+  }
+  for(const x of olds)await putRow(table,keys,x[1]);
+  for(const k of gone){
+    const m=Object.fromEntries(keys.map((c,i)=>[c,k.split(':')[i]]));m.user_id=uid;
+    ok(await sbFrom(table).delete().match(m));
+  }
+  todo.forEach(x=>prev.set(x[0],x[2]));gone.forEach(k=>prev.delete(k));
+}
+async function syncSingle(table,keyCol,row){
+  const s=JSON.stringify(row);if(SY[table]===s)return;
+  const u=ok(await sbFrom(table).update(row).eq(keyCol,uid).select(keyCol));
+  if(!u||!u.length)ok(await sbFrom(table).insert(Object.assign({[keyCol]:uid},row)));
+  SY[table]=s;
+}
+async function syncAll(s){
+  const T=buildRows(s),jobs=[];let first=null;
+  for(const n in T){const d=T[n];
+    jobs.push((d.single?syncSingle(d.single,'user_id',d.row):syncKeyed(n,d.table||n,d)).catch(e=>{if(d.soft){try{console.warn('KAIRO:',n,e)}catch(_){}}else if(!first)first=e}));}
+  await Promise.all(jobs);
+  if(first)throw first;
+}
+function seedFrom(s){
+  const T=buildRows(s);SY={};
+  for(const n in T){const d=T[n];if(d.single)SY[d.single]=JSON.stringify(d.row);else{const m=new Map();d.rows.forEach(r=>m.set(keyOf(d.keys,r),JSON.stringify(r)));SY[n]=m}}
+}
+async function loadAll(){
+  const q=(t,c,o)=>{let x=sbFrom(t).select(c).eq('user_id',uid);if(o){x=x.order(o,{ascending:true});if(o==='created_at')x=x.order('id',{ascending:true})}return x.then(ok)};
+  const [tasks,habits,chs,cds,bil,foc,jn,jc,jd,fr,ph,set]=await Promise.all([
+    q('tasks','*','created_at'),q('habits','*','created_at'),q('challenges','*','created_at'),q('countdowns','*','created_at'),
+    q('bilans','*','created_at'),q('focus_sessions','*','created_at'),
+    q('journal_notes','id,date,title,cat,ts,txt,data,created_at','created_at'),q('journal_categories','*','position'),
+    q('journal_deletions','kind,id'),q('friendships','friend_id'),
+    sbFrom('photos').select('id,kind,date,descr,created_at').eq('user_id',uid).eq('kind','journal').order('created_at',{ascending:true}).then(ok),
+    q('user_settings','*')]);
+  const mg=(r,x)=>Object.assign({},r.data||{},x);
+  const s={
+    tasks:tasks.map(r=>mg(r,Object.assign({id:r.id,done:r.done},r.date?{date:r.date}:{}))),
+    habits:habits.map(r=>mg(r,{id:r.id})),
+    challenges:chs.map(r=>mg(r,{id:r.id})),
+    cds:cds.map(r=>mg(r,Object.assign({id:r.id},r.date?{date:r.date}:{}))),
+    bilans:bil.map(r=>mg(r,Object.assign({id:r.id},r.date?{date:r.date}:{},r.ts!=null?{ts:r.ts}:{}))),
+    focus:foc.map(r=>mg(r,Object.assign({id:r.id,sec:r.sec},r.date?{date:r.date}:{},r.ts!=null?{ts:r.ts}:{},r.mode!=null?{mode:r.mode}:{}))),
+    jn:jn.map(r=>mg(r,{id:r.id,date:r.date,title:r.title,cat:r.cat,ts:r.ts,txt:r.txt})).sort((a,b)=>(b.ts||0)-(a.ts||0)),
+    jdel:jd.filter(r=>r.kind==='note').map(r=>r.id),
+    jcdel:jd.filter(r=>r.kind==='cat').map(r=>r.id),
+    friends:fr.map(r=>r.friend_id),
+    jp:ph.map(r=>({id:r.id,pid:r.id,date:r.date,desc:r.descr||''}))
+  };
+  if(jc.length)s.jcats=jc.map(r=>mg(r,{id:r.id,n:r.name}));else if(s.jcdel.length)s.jcats=[];
+  const u=set[0];
+  if(u){const d=u.data||{};s.settings=Object.assign({},d.settings_extra||{},{theme:u.theme,pw:u.pomodoro_work,pb:u.pomodoro_break,notif:u.notif});Object.assign(s,d.extra||{})}
+  return s;
+}
+
+/* Profils */
+const profOut=r=>({pseudo:r.pseudo,lc:r.pseudo_lc||String(r.pseudo||'').toLowerCase(),bio:r.bio||'',avatar:r.avatar||null,streak:r.streak||0,last:r.last_day||'',prev:r.prev||null,xp:r.xp_total||0,hidden:!!r.hidden});
+const profDocOf=r=>({id:r.id,exists:true,data:()=>profOut(r)});
+async function profSet(p){
+  const row={pseudo:p.pseudo,pseudo_lc:String(p.lc||p.pseudo).toLowerCase(),bio:p.bio||'',avatar:p.avatar||null,streak:IN(p.streak),last_day:DT(p.last),prev:p.prev||null,xp_total:IN(p.xp),hidden:!!p.hidden};
+  const u=ok(await sbFrom('profiles').update(row).eq('id',uid).select('id'));
+  if(!u||!u.length)ok(await sbFrom('profiles').insert(Object.assign({id:uid},row)));
+}
+
+/* Lecture + écriture sérialisées : jamais deux synchronisations en même temps */
+let LOCK=Promise.resolve();
+const locked=f=>{const r=LOCK.then(f);LOCK=r.catch(()=>{});return r};
+
+function makeDb(){
+  const doc=path=>{
+    const p=path.split('/');
+    if(p[0]==='profiles'){const id=p[1];return{
+      get:async()=>{const r=ok(await sbFrom('profiles').select('*').eq('id',id).limit(1));return r&&r.length?profDocOf(r[0]):{exists:false}},
+      set:async v=>{if(id!==uid)throw new Error('profil non modifiable');await profSet(v)}}}
+    const k=p[3];
+    if(k==='state')return{
+      get:()=>locked(async()=>{const s=await loadAll();seedFrom(s);return{exists:true,data:()=>clone(s)}}),
+      set:v=>locked(()=>syncAll(v))};
+    if(k==='xp')return{
+      get:async()=>{const r=ok(await sbFrom('xp_state').select('*').eq('user_id',uid).limit(1));if(!r||!r.length)return{exists:false};
+        const x=r[0],o=Object.assign({},x.data||{},{total:x.total,spent:x.spent,nTasks:x.n_tasks,store:x.store});
+        return{exists:true,data:()=>o}},
+      set:async v=>{const d=Object.assign({},v);['total','spent','nTasks','store'].forEach(c=>delete d[c]);
+        await syncSingle('xp_state','user_id',{total:IN(v.total),spent:IN(v.spent),n_tasks:IN(v.nTasks),store:v.store||{},data:d})}};
+    if(/^ph_/.test(k)){const pid=k.slice(3);return{
+      get:async()=>{const r=await sbClient().storage.from('photos').download(phPath(pid));if(r.error||!r.data)return{exists:false};
+        const img=await new Promise((res,rej)=>{const f=new FileReader();f.onload=()=>res(f.result);f.onerror=rej;f.readAsDataURL(r.data)});
+        return{exists:true,data:()=>({img})}},
+      set:async v=>{const blob=await (await fetch(v.img)).blob();
+        const r=await sbClient().storage.from('photos').upload(phPath(pid),blob,{contentType:'image/jpeg',upsert:true});if(r.error)throw r.error},
+      delete:async()=>{const r=await sbClient().storage.from('photos').remove([phPath(pid)]);if(r.error)throw r.error}}}
+    if(/^jb_/.test(k)){const id=k.slice(3);return{
+      get:async()=>{const r=ok(await sbFrom('journal_notes').select('html,ts').eq('user_id',uid).eq('id',id).limit(1));
+        return r&&r.length?{exists:true,data:()=>({html:r[0].html||'',ts:r[0].ts})}:{exists:false}},
+      set:v=>locked(async()=>{const m=SY.journal_notes||(SY.journal_notes=new Map()),row={id:String(id),html:v.html||'',ts:v.ts==null?null:IN(v.ts)};
+        if(m.has(id))await putRow('journal_notes',['id'],row);else{await putRow('journal_notes',['id'],row);m.set(id,'#html')}}),
+      delete:()=>locked(async()=>{ok(await sbFrom('journal_notes').delete().match({user_id:uid,id}));(SY.journal_notes||new Map()).delete(id)})}}
+    throw new Error('chemin inconnu : '+path);
+  };
+  const collection=name=>({where:(f,op,v)=>({get:async()=>{
+    if(name!=='profiles'||f!=='lc'||op!=='==')throw new Error('requête non gérée');
+    const r=ok(await sbFrom('profiles').select('*').eq('pseudo_lc',String(v).toLowerCase()).limit(5))||[];
+    return{empty:!r.length,docs:r.map(profDocOf)}}})});
+  return{doc,collection};
+}
+
+/* ---------- CONNEXION (Supabase Auth, pseudo + mot de passe) ---------- */
+async function apiAuth(body){
+  let r,j=null;
+  try{r=await fetch(CFG.AUTH_API||'/api/auth',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})}
+  catch(e){throw new Error('Serveur injoignable. Vérifie ta connexion.')}
+  try{j=await r.json()}catch(e){}
+  if(!r.ok||!j||j.error)throw new Error((j&&j.error)||'Le service de connexion est indisponible.');
+  return j;
+}
+let authWatch=false;
 async function init(){
   try{
-    if(!window.claude||!claude.use)return fail('la page n’est pas reconnue par Claude');
-    const user=await claude.use('user');db=await claude.use('db');
-    if(!user||!db)return fail('accès '+(user?'':'utilisateur ')+(db?'':'données ')+'indisponible');
-    uid=await user.id();if(!uid)return fail('identifiant introuvable');
-    const p=dat(await db.doc('profiles/'+uid).get());
-    if(p){prof=JSON.parse(JSON.stringify(p));await loadState();render();}else showLogin();
-  }catch(e){fail('erreur '+((e&&e.message)||e))}
+    const s=sbClient();
+    if(!authWatch){authWatch=true;s.auth.onAuthStateChange(ev=>{if(ev==='SIGNED_OUT'&&prof)location.reload()})}
+    const r=await s.auth.getSession();
+    if(r.error)throw r.error;
+    if(!r.data||!r.data.session)return showAuth('login');
+    await openSession(r.data.session.user.id);
+  }catch(e){fail((e&&e.message)||e)}
 }
-function fail(r){app.replaceChildren(h('div',{class:'center'},h('h1',{},'Connexion requise'),h('p',{class:'mute'},'Ouvre cette application depuis ton compte Claude pour enregistrer tes objectifs.'),h('p',{class:'mute',style:'font-size:12px'},'Détail : '+(r||'inconnu')),h('button',{class:'btn',on:{click:()=>{app.replaceChildren(h('p',{class:'mute center'},'Chargement…'));init()}}},'Réessayer')))}
+async function openSession(id){
+  uid=id;SY={};db=makeDb();
+  const p=dat(await db.doc('profiles/'+uid).get());
+  if(p){prof=JSON.parse(JSON.stringify(p));await loadState();render();}else showLogin();
+}
+function fail(r){app.replaceChildren(h('div',{class:'center'},h('h1',{},'Connexion impossible'),h('p',{class:'mute'},'Impossible de joindre ton compte pour le moment. Vérifie ta connexion internet puis réessaie.'),h('p',{class:'mute',style:'font-size:12px'},'Détail : '+(r||'inconnu')),h('button',{class:'btn',on:{click:()=>{app.replaceChildren(h('p',{class:'mute center'},'Chargement…'));init()}}},'Réessayer')))}
+function showAuth(mode){
+  const signup=mode==='signup';
+  const pi=h('input',{placeholder:'Pseudo',maxlength:'20',autocapitalize:'off',autocomplete:'username'});
+  const pw=h('input',{type:'password',placeholder:'Mot de passe'+(signup?' (8 caractères minimum)':''),autocomplete:signup?'new-password':'current-password'});
+  const msg=h('div',{class:'err'});
+  const go=h('button',{class:'btn',on:{click:async()=>{
+    const v=pi.value.trim(),w=pw.value;msg.textContent='';
+    if(!/^[A-Za-z0-9_]{3,20}$/.test(v)){msg.textContent='Utilise 3 à 20 lettres, chiffres ou _.';return}
+    if(signup&&(w.length<8||w.length>72)){msg.textContent='Le mot de passe doit faire entre 8 et 72 caractères.';return}
+    if(!w){msg.textContent='Entre ton mot de passe.';return}
+    go.disabled=true;
+    try{
+      const j=await apiAuth({action:signup?'signup':'login',pseudo:v,password:w});
+      const r=await sbClient().auth.setSession({access_token:j.access_token,refresh_token:j.refresh_token});
+      if(r.error)throw r.error;
+      app.replaceChildren(h('p',{class:'mute center'},'Chargement…'));
+      await openSession(j.user_id);
+    }catch(e){
+      if(uid&&!prof){uid=null;showAuth(mode);return}
+      msg.textContent=(e&&e.message)||'Erreur, réessaie.';go.disabled=false}
+  }}},signup?'Créer mon compte':'Se connecter');
+  [pi,pw].forEach(i=>i.addEventListener('keydown',e=>{if(e.key==='Enter')go.click()}));
+  const sw=h('button',{class:'btn ghost',on:{click:()=>showAuth(signup?'login':'signup')}},signup?'J’ai déjà un compte':'Créer un compte');
+  app.replaceChildren(h('div',{class:'center'},h('div',{class:'brand'},h('h1',{},'Kairo'),h('div',{class:'slogan'},'Fixe • Planifie • Réalise')),h('p',{class:'mute'},signup?'Choisis un pseudo et un mot de passe.':'Connecte-toi pour retrouver tes objectifs.'),h('div',{class:'card'},pi,h('div',{style:'height:10px'}),pw,h('div',{style:'height:10px'}),go,msg),h('div',{style:'height:10px'}),sw));
+}
+
 async function loadState(){const raw=dat(await db.doc('data/users/'+uid+'/state').get());st=raw?JSON.parse(JSON.stringify(raw)):{tasks:[],ratings:{},friends:[]};st.tasks=st.tasks||[];st.ratings=st.ratings||{};st.friends=st.friends||[];
   try{st.ratings=Object.assign({},JSON.parse(localStorage.getItem('r_'+uid)||'{}'),st.ratings)}catch(e){}
   st.bilans=st.bilans||[];
@@ -453,7 +665,7 @@ function vSay(t){const o=typeof t==='object'?t:{t};vAns=o.t;vPush('a',o.t);vSet(
 function vErr(t){vPush('a','⚠️ '+t);vSet('idle')}
 async function vAI(q){
   vBusy=true;vSet('think');
-  let sample=null;try{sample=await claude.use('sample')}catch(e){}
+  let sample=null;
   if(!sample){vBusy=false;return vSay('KAIRO AI n’est pas disponible ici.')}
   try{
     const hist=vHist.slice(-2).map(x=>'U: '+x.u+'\nA: '+x.a).join('\n');
@@ -509,7 +721,7 @@ function vStart(){
     r.onend=()=>{vRec=null;if(bad)return;vSet('idle');if(vDiscard){vDiscard=false;return}if(buf)vHandle(buf);else vErr('Je n’ai rien entendu. Réessaie ou écris ta demande.')};
     r.start();vSet('listen');return}catch(e){vRec=null}}
   vKbd(SR?'SR bloquée':'SR absente')}
-function vKbd(why){vTxt='';vPush('a','🎤 Le micro direct n’est pas autorisé dans cette fenêtre ('+(vDict?'':'dictée absente, ')+why+'). Touche le champ ci-dessous, utilise le micro de ton clavier : j’exécute ta commande dès que tu as fini. Sinon, ouvre KAIRO dans Chrome ou l’app de bureau Claude.');vSet('idle');try{vEl.in.focus()}catch(e){}}
+function vKbd(why){vTxt='';vPush('a','🎤 Le micro direct n’est pas autorisé dans cette fenêtre ('+(vDict?'':'dictée absente, ')+why+'). Touche le champ ci-dessous, utilise le micro de ton clavier : j’exécute ta commande dès que tu as fini. Sinon, ouvre KAIRO dans Chrome.');vSet('idle');try{vEl.in.focus()}catch(e){}}
 function vOrb(){if(vSt==='listen'){vStop();return}if(vSt==='speak'){vShut();return}vStart()}
 function vMicBtn(){if(vSt==='listen')vCancel();else vStart()}
 function vWrite(){
@@ -558,7 +770,7 @@ function vOpen(){
   vBuild();vSh.style.display='flex';vPend=null;vWait=null;vTxt='';vAns='';vSt='idle';vUp();vStart()}
 function vClose(){vCancel();vShut();vPend=null;vWait=null;vSt='idle';vLog=[];vHist=[];vTxtMode=false;if(vSh){vEl.box.classList.remove('vtxt');vSh.style.display='none'}}
 function voiceFab(){
-  if(!vDictTried){vDictTried=true;try{claude.use('dictation').then(d=>{vDict=d}).catch(()=>{})}catch(e){}try{vPickVoice();if(window.speechSynthesis)speechSynthesis.onvoiceschanged=vPickVoice}catch(e){}}
+  if(!vDictTried){vDictTried=true;try{vPickVoice();if(window.speechSynthesis)speechSynthesis.onvoiceschanged=vPickVoice}catch(e){}}
   return h('button',{class:'vfab','aria-label':'KAIRO AI : commande vocale',on:{click:vOpen}},ic('spark',26))}
 
 function render(){
@@ -1338,10 +1550,11 @@ function viewJournal(){
 
 /* ---------- PROFIL ---------- */
 async function saveProf(){try{await db.doc('profiles/'+uid).set(prof)}catch(e){err='Profil non enregistré.';render()}}
-function logout(){
+async function logout(){
   clearInterval(tick);try{localStorage.clear()}catch(e){}document.documentElement.dataset.theme='night';
   st=null;xp=null;prof=null;view='home';oTab='tasks';openId=null;cdOpen=null;reminded=false;shownPct=null;
-  app.replaceChildren(h('div',{class:'center'},h('div',{class:'brand'},h('h1',{},'Kairo'),h('div',{class:'slogan'},'Fixe • Planifie • Réalise')),h('p',{class:'mute'},'Tu es déconnecté de Kairo sur cet appareil. Tes données restent enregistrées sur ton compte.'),h('button',{class:'btn',on:{click:()=>{app.replaceChildren(h('p',{class:'mute center'},'Chargement…'));init()}}},'Se reconnecter')));
+  try{await sbClient().auth.signOut({scope:'local'})}catch(e){}uid=null;SY={};
+  app.replaceChildren(h('div',{class:'center'},h('div',{class:'brand'},h('h1',{},'Kairo'),h('div',{class:'slogan'},'Fixe • Planifie • Réalise')),h('p',{class:'mute'},'Tu es déconnecté de Kairo sur cet appareil. Tes données restent enregistrées sur ton compte.'),h('button',{class:'btn',on:{click:()=>{showAuth('login')}}},'Se reconnecter')));
 }
 function viewProfileHead(){
   const c=h('div',{class:'card',style:'text-align:center'});
